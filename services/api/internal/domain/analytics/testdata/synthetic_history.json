@@ -1,0 +1,116 @@
+{
+  "_comment": [
+    "Synthetic fixture. Every value is invented for testing; no real Garmin or",
+    "athlete data is present. Dates are chosen so the expectations can be",
+    "verified by hand against docs/analytics.md §3.",
+    "Week of 2026-10-19 is a complete Monday-aligned week, so its Partial flag",
+    "must be false. The current week and current month are partial."
+  ],
+  "timezone": "Asia/Jakarta",
+  "week_starts_on": 1,
+  "today": "2026-10-29",
+
+  "activities": [
+    { "local_date": "2026-10-20", "type_key": "running",             "distance_m": 10000, "duration_s": 3000, "elevation_gain_m": 50,  "avg_hr": 150 },
+    { "local_date": "2026-10-21", "type_key": "cycling",             "distance_m": 40000, "duration_s": 3600, "elevation_gain_m": 300, "avg_hr": 120 },
+    { "local_date": "2026-10-22", "type_key": "trail_running",       "distance_m": 5000,  "duration_s": 1800, "elevation_gain_m": 200, "avg_hr": 130 },
+    { "local_date": "2026-10-27", "type_key": "running",             "distance_m": 8000,  "duration_s": 2400, "elevation_gain_m": 30,  "avg_hr": 145 }
+  ],
+
+  "workouts": [
+    { "local_date": "2026-10-20", "volume_kg": 1200, "working_sets": 3 },
+    { "local_date": "2026-10-23", "volume_kg": 800,  "working_sets": 2 },
+    { "local_date": "2026-10-28", "volume_kg": 1500, "working_sets": 4 }
+  ],
+
+  "sleep": [
+    { "date": "2026-10-20", "total_s": 25200 },
+    { "date": "2026-10-21", "total_s": 28800 },
+    { "date": "2026-10-27", "total_s": 21600 },
+    { "date": "2026-10-28", "total_s": null }
+  ],
+
+  "hrv": [
+    { "date": "2026-10-20", "last_night_avg": 60 },
+    { "date": "2026-10-21", "last_night_avg": 70 },
+    { "date": "2026-10-27", "last_night_avg": 55 }
+  ],
+
+  "weight": [
+    { "date": "2026-10-20", "weight_kg": 80.0 },
+    { "date": "2026-10-22", "weight_kg": 79.0 },
+    { "date": "2026-10-28", "weight_kg": 78.5 }
+  ],
+
+  "expected": {
+    "week_2026_10_19": {
+      "start": "2026-10-19",
+      "partial": false,
+      "days_covered": 7,
+      "days_total": 7,
+      "running_distance_m": 15000,
+      "running_duration_s": 4800,
+      "running_sessions": 2,
+      "running_elevation_m": 250,
+      "running_pace_s_per_km": 320,
+      "running_avg_hr": 142.5,
+      "running_hr_sessions": 2,
+      "strength_volume_kg": 2000,
+      "strength_sets": 5,
+      "strength_sessions": 2,
+      "active_days": 4,
+      "sleep_hours_avg": 7.5,
+      "sleep_nights": 2,
+      "hrv_avg": 65,
+      "hrv_nights": 2,
+      "weight_kg_avg": 79.5,
+      "weight_entries": 2
+    },
+    "current_week": {
+      "start": "2026-10-26",
+      "partial": true,
+      "days_covered": 4,
+      "days_total": 7,
+      "running_distance_m": 8000,
+      "running_duration_s": 2400,
+      "running_sessions": 1,
+      "running_elevation_m": 30,
+      "running_pace_s_per_km": 300,
+      "running_avg_hr": 145,
+      "running_hr_sessions": 1,
+      "strength_volume_kg": 1500,
+      "strength_sets": 4,
+      "strength_sessions": 1,
+      "active_days": 2,
+      "sleep_hours_avg": 6,
+      "sleep_nights": 1,
+      "hrv_avg": 55,
+      "hrv_nights": 1,
+      "weight_kg_avg": 78.5,
+      "weight_entries": 1
+    },
+    "current_month": {
+      "start": "2026-10-01",
+      "partial": true,
+      "days_covered": 29,
+      "days_total": 31,
+      "running_distance_m": 23000,
+      "running_duration_s": 7200,
+      "running_sessions": 3,
+      "running_elevation_m": 280,
+      "running_pace_s_per_km": 313.04,
+      "running_avg_hr": 143.33,
+      "running_hr_sessions": 3,
+      "strength_volume_kg": 3500,
+      "strength_sets": 9,
+      "strength_sessions": 3,
+      "active_days": 6,
+      "sleep_hours_avg": 7,
+      "sleep_nights": 3,
+      "hrv_avg": 61.67,
+      "hrv_nights": 3,
+      "weight_kg_avg": 79.17,
+      "weight_entries": 3
+    }
+  }
+}

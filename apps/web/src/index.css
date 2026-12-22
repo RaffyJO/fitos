@@ -1,0 +1,62 @@
+@import "tailwindcss";
+
+/*
+ * Design tokens — "Calm Telemetry".
+ * See docs/product-requirements.md §6.3. Colour is semantic, never decorative;
+ * data surfaces use a 2px radius, controls use 10px.
+ */
+@theme {
+  --color-canvas: #0a0b0d;
+  --color-panel: #101216;
+  --color-raised: #171a1f;
+  --color-line: #242830;
+  --color-ink: #f2f4f7;
+  --color-ink-2: #b6bdc9;
+  --color-ink-3: #7c8595;
+  --color-load: #f5a524;
+  --color-endurance: #3dd6f5;
+  --color-recovery: #a78bfa;
+  --color-pr: #4ade80;
+  --color-warn: #fbbf24;
+  --color-danger: #f87171;
+
+  --radius-data: 2px;
+  --radius-control: 10px;
+
+  --font-mono: ui-monospace, "SFMono-Regular", "Cascadia Mono", "Roboto Mono", monospace;
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Numbers the athlete compares are monospace and tabular (PRD §6.3). */
+.numeric {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-endurance);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

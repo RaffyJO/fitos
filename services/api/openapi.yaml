@@ -1,0 +1,2622 @@
+openapi: 3.1.0
+info:
+  title: FitOS API
+  version: 0.2.0
+  description: |
+    Internal HTTP API for FitOS.
+
+    Conventions:
+      * Base path `/api/v1`. Breaking changes bump the prefix.
+      * Errors are RFC 9457 `application/problem+json`.
+      * All dates are ISO-8601. Calendar dates are `YYYY-MM-DD`; instants are RFC 3339 in UTC.
+      * All quantities are SI (kg, metres, seconds) in the API and the database.
+      * Authentication is a server-side session carried in an HttpOnly cookie.
+        Cookie-authenticated writes additionally require the `X-CSRF-Token` header,
+        whose value is delivered in a readable cookie.
+
+    Out of scope for this version: Garmin synchronisation and AI features. Both are
+    gated behind feature flags that this API reports but does not implement yet.
+servers:
+  - url: http://localhost:8080
+    description: Local development
+tags:
+  - name: system
+  - name: auth
+  - name: me
+  - name: catalogue
+  - name: admin
+  - name: routines
+  - name: schedule
+  - name: workouts
+  - name: bodyweight
+  - name: stats
+  - name: garmin
+
+paths:
+  /healthz:
+    get:
+      tags: [system]
+      operationId: health
+      summary: Liveness probe
+      description: Returns 200 whenever the process is running. It does not touch the database.
+      responses:
+        '200':
+          description: The process is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, const: ok }
+                  version: { type: string }
+
+  /readyz:
+    get:
+      tags: [system]
+      operationId: ready
+      summary: Readiness probe
+      description: Verifies the database is reachable. Returns 503 when it is not.
+      responses:
+        '200':
+          description: Ready to serve traffic.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, const: ready }
+                  database: { type: string, const: ok }
+                  version: { type: string }
+        '503':
+          description: A dependency is unavailable.
+
+  /api/v1/config:
+    get:
+      tags: [system]
+      operationId: publicConfig
+      summary: Public configuration for the web client
+      description: Safe for anonymous clients. It never exposes secrets.
+      responses:
+        '200':
+          description: Public flags.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicConfig'
+
+  /api/v1/auth/register:
+    post:
+      tags: [auth]
+      operationId: register
+      summary: Create an account
+      description: |
+        The first account on an empty instance becomes `owner`; later ones become `member`.
+
+        Whether an invite code is required depends on `registration_mode`:
+        * `open` — no code required.
+        * `invite` — required, except for the very first account (bootstrap).
+        * `closed` — self-service registration is refused once an account exists.
+
+        Rate limited per client address.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, display_name, password]
+              additionalProperties: false
+              properties:
+                email: { type: string, format: email, maxLength: 254 }
+                display_name: { type: string, minLength: 1, maxLength: 80 }
+                password: { type: string, minLength: 12, maxLength: 256 }
+                invite_code: { type: string, maxLength: 128 }
+      responses:
+        '201':
+          description: Account created and signed in.
+          headers:
+            Set-Cookie:
+              description: Session cookie (HttpOnly) and CSRF cookie (readable).
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: Sign in
+      description: |
+        Returns the same error for an unknown account and a wrong password, and
+        performs equivalent work in both cases so timing does not disclose whether
+        an address is registered. Rate limited per client address.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              additionalProperties: false
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200':
+          description: Signed in.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: Sign out of the current session
+      responses:
+        '204': { description: Signed out. Cookies cleared. }
+
+  /api/v1/auth/logout-all:
+    post:
+      tags: [auth]
+      operationId: logoutAll
+      summary: Sign out of every session
+      security: [{ sessionCookie: [] }]
+      responses:
+        '204': { description: All sessions revoked. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/auth/me:
+    get:
+      tags: [auth]
+      operationId: me
+      summary: Current account and settings
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: The signed-in account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Me'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/me/settings:
+    get:
+      tags: [me]
+      operationId: getSettings
+      summary: Read the caller's settings
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Settings.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Settings'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    patch:
+      tags: [me]
+      operationId: updateSettings
+      summary: Update the caller's settings
+      description: |
+        Partial update. `version` must match the version the client last read;
+        a stale version returns 409 and nothing is written.
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              additionalProperties: false
+              properties:
+                unit_system: { type: string, enum: [metric, imperial] }
+                timezone: { type: string, description: IANA zone, e.g. Asia/Jakarta }
+                week_starts_on: { type: integer, minimum: 0, maximum: 6 }
+                locale: { type: string, minLength: 2, maxLength: 10 }
+                default_rest_seconds: { type: integer, minimum: 0, maximum: 1800 }
+                effort_scale: { type: string, enum: [none, rir, rpe] }
+                sex_for_load_model: { type: string, enum: ['', male, female, neutral] }
+                version: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Updated settings, with the version incremented.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Settings'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Validation' }
+
+  /api/v1/exercises:
+    get:
+      tags: [catalogue]
+      operationId: listExercises
+      summary: List the shared catalogue plus the caller's own exercises
+      description: |
+        A custom exercise owned by another account is never returned. The predicate
+        is part of the query, not a post-filter.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: q
+          in: query
+          description: Case-insensitive match on name, slug or alias.
+          schema: { type: string, maxLength: 80 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 100 }
+      responses:
+        '200':
+          description: Matching exercises.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exercises:
+                    type: array
+                    items: { $ref: '#/components/schemas/Exercise' }
+                  count: { type: integer }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/admin/invites:
+    get:
+      tags: [admin]
+      operationId: listInvites
+      summary: List invites created by the owner
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Invites, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invites:
+                    type: array
+                    items: { $ref: '#/components/schemas/Invite' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [admin]
+      operationId: createInvite
+      summary: Create a single-use invite code
+      description: |
+        The response is the only time the plaintext code is available. Only its
+        SHA-256 digest is stored.
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                label: { type: string, maxLength: 80 }
+                expires_in_days: { type: integer, minimum: 1, maximum: 90, default: 7 }
+      responses:
+        '201':
+          description: Invite created.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invite: { $ref: '#/components/schemas/Invite' }
+                  code:
+                    type: string
+                    description: 32 hex characters. Shown once, never retrievable again.
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Validation' }
+
+  /api/v1/admin/invites/{id}:
+    delete:
+      tags: [admin]
+      operationId: deleteInvite
+      summary: Revoke an unused invite
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Invite revoked. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/exercises/{id}:
+    get:
+      tags: [catalogue]
+      operationId: getExercise
+      summary: One exercise visible to the caller
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The exercise.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Exercise' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/routines:
+    get:
+      tags: [routines]
+      operationId: listRoutines
+      summary: List the caller's routines
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Routines with day and exercise counts.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  routines:
+                    type: array
+                    items: { $ref: '#/components/schemas/Routine' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [routines]
+      operationId: createRoutine
+      summary: Create a routine
+      description: |
+        Array order is authoritative: the server assigns positions from index, so
+        a client cannot create duplicate or sparse positions.
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoutineInput' }
+      responses:
+        '201':
+          description: The created routine.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Routine' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/Validation' }
+
+  /api/v1/routines/{id}:
+    get:
+      tags: [routines]
+      operationId: getRoutine
+      summary: Read a routine with its current version
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The routine.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Routine' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [routines]
+      operationId: updateRoutine
+      summary: Replace a routine, creating a new version
+      description: |
+        The previous version is retired, not deleted, and logged sessions keep
+        their own snapshot, so history never changes under the athlete.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoutineInput' }
+      responses:
+        '200':
+          description: The new current version.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Routine' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Validation' }
+    delete:
+      tags: [routines]
+      operationId: deleteRoutine
+      summary: Archive a routine
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Archived. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/schedule:
+    get:
+      tags: [schedule]
+      operationId: getSchedule
+      summary: Read the weekly plan or rotation
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: The schedule.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Schedule' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    put:
+      tags: [schedule]
+      operationId: putSchedule
+      summary: Replace the weekly plan or rotation
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Schedule' }
+      responses:
+        '200':
+          description: The stored schedule.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Schedule' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/Validation' }
+
+  /api/v1/calendar:
+    get:
+      tags: [schedule]
+      operationId: getCalendar
+      summary: Resolve planned and completed days for a range
+      description: |
+        Each day is `completed`, `in_progress`, `planned`, `missed` or `rest`.
+        A planned day in the past with no workout is `missed`.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Resolved days.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  today: { type: string, format: date }
+                  from: { type: string, format: date }
+                  to: { type: string, format: date }
+                  days:
+                    type: array
+                    items: { $ref: '#/components/schemas/CalendarDay' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/calendar/{date}:
+    put:
+      tags: [schedule]
+      operationId: putCalendarDay
+      summary: Pin a date to a routine day, to rest, or to a labelled run
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: date
+          in: path
+          required: true
+          schema: { type: string, format: date }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              additionalProperties: false
+              properties:
+                kind: { type: string, enum: [workout, rest, run] }
+                routine_id: { type: string, format: uuid }
+                day_position: { type: integer, minimum: 0 }
+                label:
+                  type: string
+                  maxLength: 80
+                  description: Required when kind is run, e.g. "Easy run · 8 km".
+      responses:
+        '204': { description: Override stored. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/Validation' }
+    delete:
+      tags: [schedule]
+      operationId: deleteCalendarDay
+      summary: Remove a pin
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: date
+          in: path
+          required: true
+          schema: { type: string, format: date }
+      responses:
+        '204': { description: Override removed. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/workouts:
+    get:
+      tags: [workouts]
+      operationId: listWorkouts
+      summary: List logged sessions
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        '200':
+          description: Sessions newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workouts:
+                    type: array
+                    items: { $ref: '#/components/schemas/WorkoutSummary' }
+                  count: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [workouts]
+      operationId: startWorkout
+      summary: Start a session
+      description: |
+        Copies the planned exercises (targets only, never sets) from the given
+        routine day. Planned and actual data stay separate.
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string, maxLength: 120 }
+                local_date: { type: string, format: date }
+                routine_id: { type: string, format: uuid }
+                routine_day_position: { type: integer, minimum: 0 }
+                bodyweight_kg: { type: number, minimum: 20, maximum: 400 }
+      responses:
+        '201':
+          description: The draft session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Workout' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Validation' }
+
+  /api/v1/workouts/{id}:
+    get:
+      tags: [workouts]
+      operationId: getWorkout
+      summary: Read a session
+      description: |
+        Each exercise also carries `previous`, the sets from the most recent
+        earlier session of that exercise, so the UI can prefill loads.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Workout' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [workouts]
+      operationId: saveWorkout
+      summary: Replace a session's contents
+      description: |
+        The single write path for logging, finishing and editing a past session.
+        Derived values (set volume, estimated 1RM, session totals) are recomputed
+        server-side on every save, so statistics never drift from the sets.
+        `version` must match what the client last read; a mismatch returns 409.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WorkoutInput' }
+      responses:
+        '200':
+          description: The saved session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Workout' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Validation' }
+    delete:
+      tags: [workouts]
+      operationId: deleteWorkout
+      summary: Delete a session
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Deleted. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/workouts/active:
+    get:
+      tags: [workouts]
+      operationId: activeWorkout
+      summary: The live workout, if any
+      description: |
+        Returns `{"workout": null}` when the account is not training. The timer is
+        projected from server timestamps, so a reload continues where it left off.
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: The live session or null.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workout:
+                    oneOf:
+                      - { $ref: '#/components/schemas/Workout' }
+                      - { type: 'null' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/workouts/stats/monthly:
+    get:
+      tags: [workouts]
+      operationId: monthlyWorkoutStats
+      summary: One calendar month of completed sessions
+      description: |
+        Aggregated in the athlete's time zone. `workouts` counts sessions, while
+        `active_days` and `days` count distinct dates, so two sessions on one day
+        are two workouts and one day.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: month
+          in: query
+          schema: { type: string, pattern: '^\d{4}-\d{2}$' }
+      responses:
+        '200':
+          description: Monthly totals.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MonthlyStats' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /api/v1/workouts/{id}/summary:
+    get:
+      tags: [workouts]
+      operationId: workoutSummary
+      summary: Authoritative summary for the summary page and share cards
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Totals, muscle split and records set in this session.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  summary: { $ref: '#/components/schemas/WorkoutStats' }
+                  records:
+                    type: array
+                    items: { $ref: '#/components/schemas/ExerciseRecord' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/workouts/{id}/pause:
+    post:
+      tags: [workouts]
+      operationId: pauseWorkout
+      summary: Stop the clock
+      description: |
+        Idempotent: pausing an already paused session returns it unchanged. Pausing
+        a finished session is a 409.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The paused session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Workout' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/v1/workouts/{id}/resume:
+    post:
+      tags: [workouts]
+      operationId: resumeWorkout
+      summary: Start a new active segment
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The resumed session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Workout' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/v1/workouts/{id}/finish:
+    post:
+      tags: [workouts]
+      operationId: finishWorkout
+      summary: Freeze the duration and complete the session
+      description: |
+        The end time and duration are computed by the database. Repeating the call
+        returns the same session with the same duration, so a double click cannot
+        double-count.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The completed session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Workout' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/v1/workouts/{id}/discard:
+    post:
+      tags: [workouts]
+      operationId: discardWorkout
+      summary: Abandon a live session
+      description: The row is kept with status `discarded` and stops counting anywhere.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The discarded session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Workout' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/v1/bodyweight:
+    get:
+      tags: [bodyweight]
+      operationId: listBodyWeight
+      summary: List weigh-ins
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Weigh-ins newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/BodyWeightEntry' }
+                  count: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [bodyweight]
+      operationId: saveBodyWeight
+      summary: Record a weigh-in
+      description: One manual entry per date; recording again replaces it.
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [weight_kg]
+              additionalProperties: false
+              properties:
+                measured_on: { type: string, format: date }
+                weight_kg: { type: number, minimum: 20, maximum: 400 }
+                note: { type: string, maxLength: 500 }
+      responses:
+        '201':
+          description: The stored entry.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BodyWeightEntry' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/Validation' }
+
+  /api/v1/bodyweight/{id}:
+    delete:
+      tags: [bodyweight]
+      operationId: deleteBodyWeight
+      summary: Delete a weigh-in
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Deleted. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/stats/overview:
+    get:
+      tags: [stats]
+      operationId: statsOverview
+      summary: Dashboard aggregates
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: This week, totals, records and weekly consistency.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Overview' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/stats/analytics:
+    get:
+      tags: [stats]
+      operationId: statsAnalytics
+      summary: Unified running, strength, recovery and body-weight summary
+      description: |
+        Every figure is bucketed by the athlete's own week start and time zone
+        (`user_settings.week_starts_on`, `user_settings.timezone`), and every
+        bucket is returned, including empty ones, so a gap stays visible.
+
+        The `sources` map labels each metric family: `garmin` for values the
+        source provided, `local` for FitOS's own log, `calculated` for figures
+        FitOS derives. A locally estimated value is never presented as an
+        official Garmin metric.
+
+        Formulas and the timezone policy: docs/analytics.md.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: weeks
+          in: query
+          description: Number of weekly buckets, ending with the current week.
+          schema: { type: integer, minimum: 1, maximum: 104, default: 12 }
+        - name: months
+          in: query
+          description: Number of monthly buckets, ending with the current month.
+          schema: { type: integer, minimum: 1, maximum: 60, default: 6 }
+      responses:
+        '200':
+          description: The snapshot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AnalyticsSnapshot' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/stats/records:
+    get:
+      tags: [stats]
+      operationId: statsRecords
+      summary: Best estimated 1RM per exercise
+      description: Computed from sets on read, so editing history corrects it.
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Records, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  records:
+                    type: array
+                    items: { $ref: '#/components/schemas/ExerciseRecord' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/stats/progression:
+    get:
+      tags: [stats]
+      operationId: statsProgression
+      summary: Per-session progression for one exercise
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: exercise_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        '200':
+          description: One point per completed session.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exercise_id: { type: string, format: uuid }
+                  points:
+                    type: array
+                    items: { $ref: '#/components/schemas/ProgressionPoint' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/stats/consistency:
+    get:
+      tags: [stats]
+      operationId: statsConsistency
+      summary: Weekly training totals
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: weeks
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 104, default: 12 }
+      responses:
+        '200':
+          description: Weekly totals, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  weeks:
+                    type: array
+                    items: { $ref: '#/components/schemas/WeekPoint' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/garmin:
+    get:
+      tags: [garmin]
+      operationId: garminOverview
+      summary: Connection status, last sync and recent runs
+      description: |
+        Never returns the API key or an access token — only whether a key exists,
+        its last four characters, the connection status and the sync history.
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Overview.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GarminOverview' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    delete:
+      tags: [garmin]
+      operationId: garminDisconnect
+      summary: Remove the connection and its credential
+      security: [{ sessionCookie: [] }]
+      responses:
+        '204': { description: Disconnected. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/garmin/key:
+    put:
+      tags: [garmin]
+      operationId: garminConnect
+      summary: Store a Personal API key
+      description: |
+        The key is verified with a real token exchange before it is persisted, then
+        sealed with AES-256-GCM bound to the account. It is never returned.
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [api_key]
+              additionalProperties: false
+              properties:
+                api_key: { type: string, minLength: 8, maxLength: 512 }
+      responses:
+        '201':
+          description: Connected.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GarminConnection' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /api/v1/garmin/sync:
+    post:
+      tags: [garmin]
+      operationId: garminSync
+      summary: Queue an incremental sync
+      description: |
+        Returns as soon as the job is queued; the worker performs the calls. Repeated
+        requests while a job is pending return the same job.
+      security: [{ sessionCookie: [] }]
+      responses:
+        '202':
+          description: Queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job_id: { type: string, format: uuid }
+                  status: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/garmin/backfill:
+    post:
+      tags: [garmin]
+      operationId: garminBackfill
+      summary: Queue a bounded historical backfill
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                days: { type: integer, minimum: 1, maximum: 365, default: 90 }
+      responses:
+        '202':
+          description: Queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job_id: { type: string, format: uuid }
+                  status: { type: string }
+                  days: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Validation' }
+
+  /api/v1/garmin/runs:
+    get:
+      tags: [garmin]
+      operationId: garminRuns
+      summary: Recent sync runs
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Runs, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runs:
+                    type: array
+                    items: { $ref: '#/components/schemas/GarminSyncRun' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/ai:
+    get:
+      tags: [ai]
+      operationId: aiOverview
+      summary: Provider status, today's token spend and the supported presets
+      description: |
+        Never returns the provider API key — only whether one exists, its last
+        four characters and the capabilities the last probe observed.
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Overview.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AIOverview' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/ai/provider:
+    put:
+      tags: [ai]
+      operationId: aiConfigureProvider
+      summary: Store or replace the AI provider configuration
+      description: |
+        The key is sealed with AES-256-GCM bound to the account and is never
+        returned. The configuration is probed immediately: a model that does not
+        call the tool it is given is stored with `status: error`, because the
+        coach cannot run without tool calling. An empty `api_key` keeps the
+        stored key.
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [provider, base_url, model]
+              properties:
+                provider:
+                  type: string
+                  enum: [openai, anthropic, google, openrouter, opencode, custom]
+                base_url: { type: string, description: 'API root, e.g. https://api.openai.com/v1' }
+                model: { type: string }
+                api_key: { type: string, description: 'Omit to keep the stored key.' }
+                max_output_tokens: { type: integer, minimum: 64, maximum: 8192 }
+                request_timeout_ms: { type: integer, minimum: 1000, maximum: 120000 }
+                temperature: { type: number, minimum: 0, maximum: 2 }
+      responses:
+        '200':
+          description: The stored configuration, without the key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AISettings' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+    delete:
+      tags: [ai]
+      operationId: aiDisconnectProvider
+      summary: Remove the provider configuration and its key
+      security: [{ sessionCookie: [] }]
+      responses:
+        '204': { description: Removed. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/ai/provider/check:
+    post:
+      tags: [ai]
+      operationId: aiRecheckProvider
+      summary: Re-run the capability probe
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: The configuration with refreshed capabilities.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AISettings' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/v1/ai/conversations:
+    get:
+      tags: [ai]
+      operationId: aiListConversations
+      summary: Conversation history
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Threads, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversations:
+                    type: array
+                    items: { $ref: '#/components/schemas/AIConversation' }
+                  count: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [ai]
+      operationId: aiStartConversation
+      summary: Start a conversation with a first question
+      description: |
+        One non-streaming turn: the model may call allowlisted read-only tools,
+        which run parameterised queries scoped to the caller. Numbers come from
+        those tools; `citations` records what was asked and how many rows came
+        back. A provider failure is returned as an error and the question is kept.
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message]
+              properties:
+                message: { type: string, maxLength: 4000 }
+      responses:
+        '201':
+          description: The answer, its citations and any draft proposals.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AIChatResult' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+
+  /api/v1/ai/conversations/{id}/messages:
+    get:
+      tags: [ai]
+      operationId: aiListMessages
+      summary: Messages in one thread
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Messages, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  messages:
+                    type: array
+                    items: { $ref: '#/components/schemas/AIMessage' }
+                  count: { type: integer }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [ai]
+      operationId: aiSendMessage
+      summary: Continue a conversation
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message]
+              properties:
+                message: { type: string, maxLength: 4000 }
+      responses:
+        '200':
+          description: The answer, its citations and any draft proposals.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AIChatResult' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+
+  /api/v1/ai/conversations/{id}:
+    delete:
+      tags: [ai]
+      operationId: aiDeleteConversation
+      summary: Delete a thread and its messages
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Deleted. }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/ai/reports:
+    get:
+      tags: [ai]
+      operationId: aiListReports
+      summary: Report history
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Reports, newest first, without metrics.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reports:
+                    type: array
+                    items: { $ref: '#/components/schemas/AIReport' }
+                  count: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [ai]
+      operationId: aiGenerateReport
+      summary: Generate the previous complete week or month report
+      description: |
+        Metrics are computed deterministically in Go and stored with the report.
+        The narrative may only mention numbers present in those metrics; a
+        narrative that invents one is regenerated once, then replaced by
+        deterministic template text and marked `narrative_source: template`.
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [period]
+              properties:
+                period: { type: string, enum: [week, month] }
+      responses:
+        '201':
+          description: The stored report, including its metrics.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AIReport' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /api/v1/ai/reports/{id}:
+    get:
+      tags: [ai]
+      operationId: aiGetReport
+      summary: One report with its metrics
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The report.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AIReport' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/ai/proposals:
+    get:
+      tags: [ai]
+      operationId: aiListProposals
+      summary: Draft training plans
+      description: |
+        A proposal is inert. Nothing in the training tables changes until the
+        athlete calls approve.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [draft, approved, discarded] }
+      responses:
+        '200':
+          description: Proposals, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  proposals:
+                    type: array
+                    items: { $ref: '#/components/schemas/AIPlanProposal' }
+                  count: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/ai/proposals/{id}/approve:
+    post:
+      tags: [ai]
+      operationId: aiApproveProposal
+      summary: Approve a draft, creating the routine
+      description: |
+        The only path from a proposal to a routine, and it requires a human
+        request. The proposal is claimed atomically, so a second approval cannot
+        create a duplicate routine.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '201':
+          description: The created routine and the decided proposal.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  proposal: { $ref: '#/components/schemas/AIPlanProposal' }
+                  routine: { $ref: '#/components/schemas/Routine' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/v1/ai/proposals/{id}/discard:
+    post:
+      tags: [ai]
+      operationId: aiDiscardProposal
+      summary: Discard a draft
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The discarded proposal.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AIPlanProposal' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/v1/goals:
+    get:
+      tags: [ai]
+      operationId: listGoals
+      summary: Active goals
+      description: These are the only goals the coach may reason about.
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Goals.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  goals:
+                    type: array
+                    items: { $ref: '#/components/schemas/Goal' }
+                  count: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [ai]
+      operationId: createGoal
+      summary: Record a goal
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, title]
+              properties:
+                kind:
+                  type: string
+                  enum: [strength, endurance, bodyweight, consistency, recovery]
+                title: { type: string, maxLength: 120 }
+                target_value: { type: number }
+                target_unit: { type: string, maxLength: 20 }
+                target_date: { type: string, format: date }
+                notes: { type: string, maxLength: 500 }
+      responses:
+        '201':
+          description: The created goal.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Goal' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /api/v1/goals/{id}:
+    delete:
+      tags: [ai]
+      operationId: deleteGoal
+      summary: Remove a goal
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Deleted. }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/tokens:
+    get:
+      tags: [tokens]
+      operationId: listAPITokens
+      summary: Personal access tokens for external agents
+      description: |
+        Tokens are for a server-side agent (Hermes, a script, a phone shortcut)
+        that has no browser session. Only the last four characters are returned;
+        the token itself is shown once, at creation. Session-only: a token cannot
+        list, mint or revoke tokens.
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Tokens, newest first, including revoked ones.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tokens:
+                    type: array
+                    items: { $ref: '#/components/schemas/APIToken' }
+                  count: { type: integer }
+        '403':
+          description: Refused because the request used a token.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+    post:
+      tags: [tokens]
+      operationId: createAPIToken
+      summary: Mint a token, returning it once
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 60 }
+                scopes:
+                  type: array
+                  items: { type: string, enum: [read, write] }
+                  description: Defaults to read. Write implies read.
+                expires_in_days:
+                  type: integer
+                  minimum: 1
+                  maximum: 365
+                  description: Omit for no expiry.
+      responses:
+        '201':
+          description: The token, in clear text, for the only time.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreatedAPIToken' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /api/v1/tokens/{id}:
+    delete:
+      tags: [tokens]
+      operationId: revokeAPIToken
+      summary: Revoke a token immediately
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Revoked. }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: fitos_session
+      description: |
+        In production the cookie is `__Host-fitos_session` (Secure, HttpOnly,
+        SameSite=Lax, Path=/). Writes that use it also require `X-CSRF-Token`.
+
+  responses:
+    BadRequest:
+      description: The request could not be parsed.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: No valid session.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: The request was refused (origin, CSRF, invite or registration policy).
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: The resource does not exist, or does not belong to the caller.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: A uniqueness or version precondition failed.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Validation:
+      description: One or more fields were rejected.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    RateLimited:
+      description: Too many attempts from this address.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    ServiceUnavailable:
+      description: An upstream dependency (Garmin or the AI provider) could not be reached.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    TooManyRequests:
+      description: A budget or rate limit was reached.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    GatewayTimeout:
+      description: An upstream dependency did not answer in time.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    UnprocessableEntity:
+      description: The request was understood but cannot be accepted.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+
+  schemas:
+    AISettings:
+      type: object
+      required: [provider, base_url, model, status]
+      properties:
+        provider:
+          type: string
+          enum: [openai, anthropic, google, openrouter, opencode, custom]
+        base_url: { type: string }
+        model: { type: string }
+        key_id: { type: string, description: 'Which instance encryption key sealed the key.' }
+        key_last4: { type: string, description: 'Only the last four characters, never the key.' }
+        max_output_tokens: { type: integer }
+        request_timeout_ms: { type: integer }
+        temperature: { type: number }
+        capabilities:
+          type: object
+          description: Observed by the last probe, never inferred from the vendor.
+          properties:
+            tool_calling: { type: boolean }
+            structured_output: { type: boolean }
+            streaming: { type: boolean }
+            max_context_tokens: { type: integer }
+            max_output_tokens: { type: integer }
+        status:
+          type: string
+          enum: [unverified, ok, needs_key, error]
+          description: 'error with last_error explaining why is a normal, recoverable state.'
+        last_error:
+          oneOf: [{ type: string }, { type: 'null' }]
+        last_checked_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+
+    AIOverview:
+      type: object
+      required: [enabled, configured, tokens_used_today, daily_token_budget, presets]
+      properties:
+        enabled: { type: boolean, description: Operator flag (AI_ENABLED). }
+        configured: { type: boolean }
+        settings:
+          oneOf:
+            - { $ref: '#/components/schemas/AISettings' }
+            - { type: 'null' }
+        tokens_used_today: { type: integer }
+        daily_token_budget: { type: integer }
+        requires_tool_calling: { type: boolean }
+        presets:
+          type: array
+          items:
+            type: object
+            properties:
+              kind: { type: string }
+              label: { type: string }
+              base_url: { type: string }
+              example_model: { type: string }
+              docs_hint: { type: string }
+
+    AIConversation:
+      type: object
+      required: [id, title, message_count, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        message_count: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    AICitation:
+      type: object
+      description: |
+        What a tool was asked and how much it returned. The rows themselves are
+        not stored, so the transcript stays small and contains no bulk health data.
+      required: [tool, row_count]
+      properties:
+        tool: { type: string, enum: [get_training_summary, get_workout_history, get_activities, get_exercise_history, get_recovery, get_goals, get_exercise_catalogue, propose_plan] }
+        arguments: { type: object, additionalProperties: true }
+        row_count: { type: integer }
+        range: { type: string, description: 'ISO from..to, when the tool took a range.' }
+        proposal_id: { type: string, format: uuid }
+
+    AIMessage:
+      type: object
+      required: [id, role, content, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        conversation_id: { type: string, format: uuid }
+        role: { type: string, enum: [user, assistant] }
+        content: { type: string }
+        citations:
+          type: array
+          items: { $ref: '#/components/schemas/AICitation' }
+        provider:
+          oneOf: [{ type: string }, { type: 'null' }]
+        model:
+          oneOf: [{ type: string }, { type: 'null' }]
+        input_tokens:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        output_tokens:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        created_at: { type: string, format: date-time }
+
+    AIChatResult:
+      type: object
+      required: [conversation_id, message, usage, provider, model]
+      properties:
+        conversation_id: { type: string, format: uuid }
+        message: { $ref: '#/components/schemas/AIMessage' }
+        proposals:
+          type: array
+          items: { $ref: '#/components/schemas/AIPlanProposal' }
+        usage:
+          type: object
+          properties:
+            input_tokens: { type: integer }
+            output_tokens: { type: integer }
+        provider: { type: string }
+        model: { type: string }
+
+    AIReport:
+      type: object
+      required: [id, period_kind, period_start, period_end, status, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        period_kind: { type: string, enum: [week, month] }
+        period_start: { type: string, format: date }
+        period_end: { type: string, format: date }
+        status: { type: string, enum: [succeeded, failed] }
+        metrics:
+          type: object
+          description: |
+            The deterministic input. Every number in the narrative must appear
+            here; docs/analytics.md defines how each one is computed.
+          additionalProperties: true
+        narrative:
+          oneOf: [{ type: string }, { type: 'null' }]
+        narrative_source:
+          oneOf:
+            - { type: string, enum: [model, template] }
+            - { type: 'null' }
+        provider:
+          oneOf: [{ type: string }, { type: 'null' }]
+        model:
+          oneOf: [{ type: string }, { type: 'null' }]
+        error_code:
+          oneOf: [{ type: string }, { type: 'null' }]
+        created_at: { type: string, format: date-time }
+
+    AIPlanProposal:
+      type: object
+      required: [id, status, rationale, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        conversation_id:
+          oneOf: [{ type: string, format: uuid }, { type: 'null' }]
+        status: { type: string, enum: [draft, approved, discarded] }
+        rationale: { type: string }
+        plan:
+          type: object
+          description: Proposed days with resolved catalogue exercise ids.
+          additionalProperties: true
+        routine_id:
+          oneOf: [{ type: string, format: uuid }, { type: 'null' }]
+        created_at: { type: string, format: date-time }
+        decided_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+
+    MuscleVolume:
+      type: object
+      description: One muscle group's share of the work. A coaching label, not a measurement of activation.
+      required: [muscle, sets, volume_kg, share]
+      properties:
+        muscle: { type: string }
+        sets: { type: integer }
+        volume_kg: { type: number }
+        share: { type: number, description: '0..1 of the session or month volume' }
+
+    WorkoutStats:
+      type: object
+      required: [workout_id, name, local_date, status]
+      properties:
+        workout_id: { type: string, format: uuid }
+        name: { type: string }
+        local_date: { type: string, format: date }
+        status: { type: string, enum: [planned, in_progress, paused, completed, skipped, discarded] }
+        started_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+        ended_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+        duration_seconds:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        exercise_count: { type: integer }
+        set_count: { type: integer, description: Completed sets, warm-ups included. }
+        working_sets: { type: integer, description: Qualifying sets only; these produce volume. }
+        rep_count: { type: integer }
+        volume_kg:
+          type: number
+          description: Sum of weight x reps over working, drop and amrap sets. Warm-ups are excluded.
+        muscles:
+          type: array
+          items: { $ref: '#/components/schemas/MuscleVolume' }
+
+    MonthlyStats:
+      type: object
+      required: [month, workouts, active_days, days]
+      properties:
+        month: { type: string, example: '2026-10' }
+        workouts: { type: integer, description: Completed sessions. }
+        active_days: { type: integer, description: Distinct dates with a completed session. }
+        duration_seconds: { type: integer }
+        volume_kg: { type: number }
+        working_sets: { type: integer }
+        days:
+          type: array
+          items: { type: string, format: date }
+        top_muscles:
+          type: array
+          items: { $ref: '#/components/schemas/MuscleVolume' }
+
+    APIToken:
+      type: object
+      description: A scoped personal access token. The secret is never returned here.
+      required: [id, name, token_last4, scopes, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        token_last4: { type: string }
+        scopes:
+          type: array
+          items: { type: string, enum: [read, write] }
+        created_at: { type: string, format: date-time }
+        last_used_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+        expires_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+        revoked_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+
+    CreatedAPIToken:
+      allOf:
+        - { $ref: '#/components/schemas/APIToken' }
+        - type: object
+          required: [token]
+          properties:
+            token:
+              type: string
+              description: Shown once at creation and never again.
+
+    Goal:
+      type: object
+      required: [id, kind, title, status, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [strength, endurance, bodyweight, consistency, recovery] }
+        title: { type: string }
+        target_value:
+          oneOf: [{ type: number }, { type: 'null' }]
+        target_unit:
+          oneOf: [{ type: string }, { type: 'null' }]
+        target_date:
+          oneOf: [{ type: string, format: date }, { type: 'null' }]
+        notes:
+          oneOf: [{ type: string }, { type: 'null' }]
+        status: { type: string, enum: [active, achieved, dropped] }
+        created_at: { type: string, format: date-time }
+
+    Problem:
+      type: object
+      required: [type, title, status]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        code:
+          type: string
+          description: Stable machine-readable identifier, e.g. invalid_credentials.
+        errors:
+          type: array
+          items: { $ref: '#/components/schemas/FieldIssue' }
+
+    FieldIssue:
+      type: object
+      required: [field, message]
+      properties:
+        field: { type: string }
+        message: { type: string }
+
+    User:
+      type: object
+      required: [id, email, display_name, role, status, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        display_name: { type: string }
+        role: { type: string, enum: [owner, member] }
+        status: { type: string, enum: [active, disabled] }
+        created_at: { type: string, format: date-time }
+
+    Settings:
+      type: object
+      required: [unit_system, timezone, week_starts_on, locale, default_rest_seconds, effort_scale, version]
+      properties:
+        unit_system: { type: string, enum: [metric, imperial] }
+        timezone: { type: string }
+        week_starts_on: { type: integer, minimum: 0, maximum: 6 }
+        locale: { type: string }
+        default_rest_seconds: { type: integer }
+        effort_scale: { type: string, enum: [none, rir, rpe] }
+        sex_for_load_model:
+          oneOf:
+            - { type: string, enum: [male, female, neutral] }
+            - { type: 'null' }
+        version: { type: integer }
+
+    Me:
+      type: object
+      required: [user, settings]
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        settings: { $ref: '#/components/schemas/Settings' }
+
+    Exercise:
+      type: object
+      required: [id, slug, name, category, source, license, primary_muscles, secondary_muscles, equipment, is_custom]
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        name: { type: string }
+        category: { type: string, enum: [strength, cardio, mobility, carry] }
+        movement_pattern:
+          oneOf:
+            - type: string
+            - type: 'null'
+        mechanic:
+          oneOf:
+            - { type: string, enum: [compound, isolation] }
+            - { type: 'null' }
+        difficulty:
+          oneOf:
+            - { type: string, enum: [beginner, intermediate, advanced] }
+            - { type: 'null' }
+        is_unilateral: { type: boolean }
+        is_timed: { type: boolean }
+        uses_bodyweight: { type: boolean }
+        instructions_md: { type: string }
+        source: { type: string, enum: [seed, custom, imported] }
+        license: { type: string }
+        primary_muscles: { type: array, items: { type: string } }
+        secondary_muscles: { type: array, items: { type: string } }
+        equipment: { type: array, items: { type: string } }
+        is_custom: { type: boolean }
+
+    Invite:
+      type: object
+      required: [id, label, created_at, expires_at]
+      properties:
+        id: { type: string, format: uuid }
+        label: { type: string }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        used_at:
+          oneOf:
+            - { type: string, format: date-time }
+            - { type: 'null' }
+
+    PublicConfig:
+      type: object
+      required: [registration_mode, garmin_enabled, ai_enabled, version]
+      properties:
+        registration_mode: { type: string, enum: [open, invite, closed] }
+        garmin_enabled:
+          type: boolean
+          description: False in this release. Garmin is gated behind a terms review.
+        ai_enabled:
+          type: boolean
+          description: False in this release.
+        version: { type: string }
+
+    # ------------------------------------------------------------ training
+
+    RoutineExercise:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        exercise_id: { type: string, format: uuid }
+        exercise_name: { type: string }
+        position: { type: integer }
+        superset_group:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        rest_seconds:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        target_sets:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        target_reps_min:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        target_reps_max:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        target_weight_kg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        target_rpe:
+          oneOf: [{ type: number }, { type: 'null' }]
+        notes:
+          oneOf: [{ type: string }, { type: 'null' }]
+
+    RoutineDay:
+      type: object
+      required: [position, name]
+      properties:
+        id: { type: string, format: uuid }
+        position: { type: integer, minimum: 0 }
+        name: { type: string, maxLength: 60 }
+        is_deload: { type: boolean }
+        exercises:
+          type: array
+          items: { $ref: '#/components/schemas/RoutineExercise' }
+
+    Routine:
+      type: object
+      required: [id, name, version_no, days]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        goal:
+          oneOf: [{ type: string }, { type: 'null' }]
+        version_no: { type: integer }
+        day_count: { type: integer }
+        exercise_count: { type: integer }
+        updated_at: { type: string, format: date-time }
+        days:
+          type: array
+          items: { $ref: '#/components/schemas/RoutineDay' }
+
+    RoutineExerciseInput:
+      type: object
+      required: [exercise_id]
+      additionalProperties: false
+      properties:
+        exercise_id: { type: string, format: uuid }
+        superset_group: { type: integer }
+        rest_seconds: { type: integer, minimum: 0, maximum: 1800 }
+        target_sets: { type: integer, minimum: 1, maximum: 20 }
+        target_reps_min: { type: integer, minimum: 1, maximum: 200 }
+        target_reps_max: { type: integer, minimum: 1, maximum: 200 }
+        target_weight_kg: { type: number, minimum: 0, maximum: 1000 }
+        target_rpe: { type: number, minimum: 1, maximum: 10 }
+        notes: { type: string, maxLength: 1000 }
+
+    RoutineDayInput:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        is_deload: { type: boolean }
+        exercises:
+          type: array
+          maxItems: 40
+          items: { $ref: '#/components/schemas/RoutineExerciseInput' }
+
+    RoutineInput:
+      type: object
+      required: [name, days]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        goal: { type: string, maxLength: 200 }
+        days:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items: { $ref: '#/components/schemas/RoutineDayInput' }
+
+    WorkoutSet:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        position: { type: integer }
+        kind: { type: string, enum: [warmup, working, drop, amrap, timed] }
+        weight_kg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        added_load_kg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        reps:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        reps_per_side: { type: boolean }
+        duration_s:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        distance_m:
+          oneOf: [{ type: number }, { type: 'null' }]
+        rir:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        rpe:
+          oneOf: [{ type: number }, { type: 'null' }]
+        is_completed: { type: boolean }
+        e1rm_kg:
+          oneOf: [{ type: number }, { type: 'null' }]
+          description: Epley estimate; null for warm-ups and non-external loads.
+        volume_kg:
+          oneOf: [{ type: number }, { type: 'null' }]
+
+    PreviousPerformance:
+      type: object
+      properties:
+        date: { type: string, format: date }
+        sets:
+          type: array
+          items: { $ref: '#/components/schemas/WorkoutSet' }
+
+    WorkoutExercise:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        exercise_id: { type: string, format: uuid }
+        exercise_name: { type: string }
+        uses_bodyweight: { type: boolean }
+        is_timed: { type: boolean }
+        position: { type: integer }
+        rest_seconds:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        target_sets:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        target_reps_min:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        target_reps_max:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        target_weight_kg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        notes:
+          oneOf: [{ type: string }, { type: 'null' }]
+        sets:
+          type: array
+          items: { $ref: '#/components/schemas/WorkoutSet' }
+        previous:
+          oneOf:
+            - { $ref: '#/components/schemas/PreviousPerformance' }
+            - { type: 'null' }
+
+    Workout:
+      type: object
+      required: [id, name, local_date, status, version, exercises]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        local_date: { type: string, format: date }
+        status: { type: string, enum: [planned, in_progress, completed, skipped] }
+        started_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+        ended_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+        routine_id:
+          oneOf: [{ type: string, format: uuid }, { type: 'null' }]
+        routine_name:
+          oneOf: [{ type: string }, { type: 'null' }]
+        routine_day_position:
+          oneOf: [{ type: integer }, { type: 'null' }]
+        notes:
+          oneOf: [{ type: string }, { type: 'null' }]
+        session_rpe:
+          oneOf: [{ type: number }, { type: 'null' }]
+        bodyweight_kg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        volume_kg: { type: number }
+        working_sets: { type: integer }
+        version: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        exercises:
+          type: array
+          items: { $ref: '#/components/schemas/WorkoutExercise' }
+
+    WorkoutSummary:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        local_date: { type: string, format: date }
+        status: { type: string }
+        started_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+        ended_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+        routine_id:
+          oneOf: [{ type: string, format: uuid }, { type: 'null' }]
+        routine_name:
+          oneOf: [{ type: string }, { type: 'null' }]
+        volume_kg: { type: number }
+        working_sets: { type: integer }
+        exercise_count: { type: integer }
+        version: { type: integer }
+
+    SetInput:
+      type: object
+      required: [kind]
+      additionalProperties: false
+      properties:
+        kind: { type: string, enum: [warmup, working, drop, amrap, timed] }
+        weight_kg: { type: number, minimum: 0, maximum: 1000 }
+        added_load_kg: { type: number, minimum: 0, maximum: 500 }
+        reps: { type: integer, minimum: 0, maximum: 500 }
+        reps_per_side: { type: boolean }
+        duration_s: { type: integer, minimum: 0, maximum: 86400 }
+        distance_m: { type: number, minimum: 0 }
+        rir: { type: integer, minimum: 0, maximum: 10 }
+        rpe: { type: number, minimum: 1, maximum: 10 }
+        is_completed: { type: boolean }
+
+    ExerciseInput:
+      type: object
+      required: [exercise_id]
+      additionalProperties: false
+      properties:
+        exercise_id: { type: string, format: uuid }
+        rest_seconds: { type: integer, minimum: 0, maximum: 1800 }
+        notes: { type: string, maxLength: 1000 }
+        sets:
+          type: array
+          maxItems: 40
+          items: { $ref: '#/components/schemas/SetInput' }
+
+    WorkoutInput:
+      type: object
+      required: [version, name, local_date, status]
+      additionalProperties: false
+      properties:
+        version: { type: integer, minimum: 1 }
+        name: { type: string, minLength: 1, maxLength: 120 }
+        local_date: { type: string, format: date }
+        status: { type: string, enum: [planned, in_progress, completed, skipped] }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: string, format: date-time }
+        session_rpe: { type: number, minimum: 1, maximum: 10 }
+        notes: { type: string, maxLength: 4000 }
+        bodyweight_kg: { type: number, minimum: 20, maximum: 400 }
+        exercises:
+          type: array
+          maxItems: 30
+          items: { $ref: '#/components/schemas/ExerciseInput' }
+
+    ScheduleEntry:
+      type: object
+      required: [routine_id, day_position]
+      properties:
+        weekday: { type: integer, minimum: 0, maximum: 6 }
+        position: { type: integer, minimum: 0 }
+        routine_id: { type: string, format: uuid }
+        day_position: { type: integer, minimum: 0 }
+
+    Schedule:
+      type: object
+      required: [mode, week, rotation]
+      properties:
+        mode: { type: string, enum: [weekly, rotation] }
+        week:
+          type: array
+          items: { $ref: '#/components/schemas/ScheduleEntry' }
+        rotation:
+          type: array
+          items: { $ref: '#/components/schemas/ScheduleEntry' }
+
+    PlanRef:
+      type: object
+      properties:
+        routine_id: { type: string, format: uuid }
+        day_position: { type: integer }
+        routine_name: { type: string }
+        day_name: { type: string }
+
+    WorkoutRef:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        status: { type: string }
+        volume_kg: { type: number }
+        working_sets: { type: integer }
+
+    CalendarDay:
+      type: object
+      required: [date, kind]
+      properties:
+        date: { type: string, format: date }
+        kind: { type: string, enum: [completed, in_progress, planned, missed, rest] }
+        planned:
+          oneOf:
+            - { $ref: '#/components/schemas/PlanRef' }
+            - { type: 'null' }
+        workouts:
+          type: array
+          items: { $ref: '#/components/schemas/WorkoutRef' }
+
+    BodyWeightEntry:
+      type: object
+      required: [id, measured_on, weight_kg, source, version]
+      properties:
+        id: { type: string, format: uuid }
+        measured_on: { type: string, format: date }
+        weight_kg: { type: number }
+        note:
+          oneOf: [{ type: string }, { type: 'null' }]
+        source: { type: string, enum: [manual, garmin] }
+        version: { type: integer }
+
+    ExerciseRecord:
+      type: object
+      properties:
+        exercise_id: { type: string, format: uuid }
+        exercise_name: { type: string }
+        e1rm_kg: { type: number }
+        achieved_on: { type: string, format: date }
+        previous_e1rm_kg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        previous_on:
+          oneOf: [{ type: string, format: date }, { type: 'null' }]
+
+    ProgressionPoint:
+      type: object
+      properties:
+        date: { type: string, format: date }
+        best_e1rm_kg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        volume_kg: { type: number }
+        sets: { type: integer }
+        top_weight_kg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        top_reps:
+          oneOf: [{ type: integer }, { type: 'null' }]
+
+    WeekPoint:
+      type: object
+      properties:
+        week_start: { type: string, format: date }
+        sessions: { type: integer, description: Completed FitOS strength sessions. }
+        volume_kg: { type: number, description: Strength volume, warm-ups excluded. }
+        sets: { type: integer, description: Strength working sets. }
+        running_sessions: { type: integer, description: Imported Garmin running activities. }
+        running_distance_m: { type: number }
+        active_days: { type: integer }
+        partial: { type: boolean, description: True when the week is not fully elapsed. }
+
+    AnalyticsPeriod:
+      type: object
+      required: [kind, start, end, partial, days_covered, days_total]
+      properties:
+        kind: { type: string, enum: [week, month] }
+        start: { type: string, format: date }
+        end: { type: string, format: date }
+        partial:
+          type: boolean
+          description: |
+            True when the window extends beyond the requested range or beyond
+            today. Compare a partial window with DaysCovered, never as a full one.
+        days_covered: { type: integer }
+        days_total: { type: integer }
+        running_distance_m: { type: number, description: Garmin-provided. }
+        running_duration_s: { type: number, description: Garmin-provided timer duration. }
+        running_sessions: { type: integer }
+        running_elevation_m: { type: number }
+        running_pace_s_per_km:
+          oneOf: [{ type: number }, { type: 'null' }]
+          description: |
+            Calculated by FitOS as duration ÷ distance. Null below 500 m, where a
+            pace would be noise presented as precision.
+        running_avg_hr:
+          oneOf: [{ type: number }, { type: 'null' }]
+          description: Duration-weighted mean of the source's per-activity average.
+        running_hr_sessions:
+          type: integer
+          description: How many sessions contributed to `running_avg_hr`.
+        strength_volume_kg: { type: number, description: Calculated from FitOS sets. }
+        strength_sets: { type: integer }
+        strength_sessions: { type: integer }
+        active_days:
+          type: integer
+          description: Distinct dates with a completed session or an imported activity.
+        sleep_hours_avg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        sleep_nights: { type: integer }
+        hrv_avg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        hrv_nights: { type: integer }
+        weight_kg_avg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        weight_entries: { type: integer }
+
+    AnalyticsSnapshot:
+      type: object
+      required: [timezone, today, week_starts_on, current_week, current_month, weeks, months, sources]
+      properties:
+        timezone:
+          type: string
+          description: IANA zone used for every calendar boundary in this payload.
+        today: { type: string, format: date, description: Today in `timezone`. }
+        week_starts_on: { type: integer, minimum: 0, maximum: 6 }
+        current_week: { $ref: '#/components/schemas/AnalyticsPeriod' }
+        current_month: { $ref: '#/components/schemas/AnalyticsPeriod' }
+        weeks:
+          type: array
+          items: { $ref: '#/components/schemas/AnalyticsPeriod' }
+        months:
+          type: array
+          items: { $ref: '#/components/schemas/AnalyticsPeriod' }
+        sources:
+          type: object
+          additionalProperties: { type: string, enum: [garmin, local, calculated, mixed] }
+          description: Origin of each metric family.
+
+    Overview:
+      type: object
+      properties:
+        week_start: { type: string, format: date }
+        sessions_this_week: { type: integer }
+        volume_this_week: { type: number }
+        sets_this_week: { type: integer }
+        total_sessions: { type: integer }
+        last_workout_on:
+          oneOf: [{ type: string, format: date }, { type: 'null' }]
+        latest_weight_kg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        weight_change_kg:
+          oneOf: [{ type: number }, { type: 'null' }]
+        top_records:
+          type: array
+          items: { $ref: '#/components/schemas/ExerciseRecord' }
+        weekly:
+          type: array
+          items: { $ref: '#/components/schemas/WeekPoint' }
+
+    # ------------------------------------------------------------ garmin
+
+    GarminConnection:
+      type: object
+      required: [id, provider, status, key_last4]
+      description: |
+        The stored link to Garmin. Ciphertexts are never part of this representation.
+      properties:
+        id: { type: string, format: uuid }
+        provider: { type: string, const: garmin }
+        key_id: { type: string, description: Which encryption key sealed the credential. }
+        key_last4: { type: string, description: Last four characters of the key, for recognition only. }
+        status:
+          type: string
+          enum: [connected, needs_rekey, error, disconnected]
+        last_error:
+          oneOf: [{ type: string }, { type: 'null' }]
+        last_synced_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+        activities_synced_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+        health_synced_through:
+          oneOf: [{ type: string, format: date }, { type: 'null' }]
+        token_expires_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    GarminSyncRun:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [incremental, backfill] }
+        status: { type: string, enum: [running, succeeded, partial, failed, skipped] }
+        started_at: { type: string, format: date-time }
+        finished_at:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+        stats:
+          type: object
+          additionalProperties: true
+          description: |
+            Counters per resource plus `failed_resources`, which lists the resources
+            that failed without failing the whole run.
+        error_code:
+          oneOf: [{ type: string }, { type: 'null' }]
+        error_detail:
+          oneOf: [{ type: string }, { type: 'null' }]
+
+    GarminOverview:
+      type: object
+      required: [enabled, allowed, runs]
+      properties:
+        enabled: { type: boolean, description: Instance flag (`GARMIN_ENABLED`). }
+        allowed:
+          type: boolean
+          description: Whether this account may connect (owner-only unless multi-user is enabled).
+        reason:
+          type: string
+          description: Why connecting is not allowed, when it is not.
+        connection:
+          oneOf:
+            - { $ref: '#/components/schemas/GarminConnection' }
+            - { type: 'null' }
+        runs:
+          type: array
+          items: { $ref: '#/components/schemas/GarminSyncRun' }
